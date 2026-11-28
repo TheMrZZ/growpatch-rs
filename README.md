@@ -88,12 +88,21 @@ You need a Rust toolchain (stable, edition 2021). The release was built and chec
 
 ```
 cd grower
-cargo build --release
+cargo build --release --locked
 ./target/release/grower --params params.json --seed 3868 2727 12409 \
     --target-dir out --segment-name patch --rng-seed 1447
 ```
 
-The grower depends on the kernel crate `../ncp` as a path dependency. Keep the two folders side by side.
+**Data for this command.** `bench/bench.py` (see `bench/README.md`) downloads the public normal-grid slices that the tutorial seed needs (2,697 files, about 1.9 GB) into `bench/data/normal-grids`, and writes the parameter file `bench/data/params-30.json` for the tutorial run. Use that file as `params.json`. Its main keys are:
+
+```
+{"mode": "seed", "generations": 30, "step_size": 20, "voxelsize": 8.64,
+ "z_min": 11520, "z_max": 13440, "normal_grid_path": "<absolute path of bench/data/normal-grids>"}
+```
+
+The download prints no progress. It can take more than half an hour on a home connection.
+
+The grower depends on the kernel crate `../ncp` as a path dependency. Keep the two folders side by side. The release profile keeps debug information (`debug = true`) for profiling, so the binary is larger than a build without it.
 
 **Optional profile-guided build.** `grower/scripts/build-pgo.sh <normal grid folder> [x y z]` builds an instrumented grower, runs it on one patch of your grid (default: the tutorial seed of PHerc. 1447) in both orders, and builds the grower again with that profile into `grower/target-pgo/release/grower`. It needs the `llvm-tools` component of your Rust toolchain. The output is the same as the plain build; the time is 3 to 9 % lower in our tests (table below).
 
