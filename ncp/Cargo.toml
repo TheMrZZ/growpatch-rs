@@ -1,0 +1,16 @@
+[package]
+name = "ncp"
+version = "0.1.0"
+edition = "2021"
+description = "The normal-grid loss of VC3D GrowPatch (query, filter, residual and Jacobian) for the growpatch-rs grower"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+wide = "0.7"
+rayon = "1"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+debug = true
+lto = false

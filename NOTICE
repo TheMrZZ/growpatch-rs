@@ -1,0 +1,128 @@
+growpatch-rs
+A surface grower that follows VC3D GrowPatch (seed mode with a normal grid).
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See the file LICENSE.
+
+------------------------------------------------------------------------------
+Source of the algorithm
+------------------------------------------------------------------------------
+The grower ports the seed-mode growth of VC3D GrowPatch from Volume
+Cartographer, in the villa repository of the Vesuvius Challenge
+(https://github.com/ScrollPrize/villa, directory volume-cartographer).
+Volume Cartographer is licensed under the GNU General Public License,
+version 3 or later, and carries this notice:
+
+  Volume Cartographer:
+  A library and toolkit for virtually unwrapping volumetric datasets
+  Copyright (C) 2023  EduceLab
+
+The ported or followed parts come from these files of volume-cartographer
+(villa commit a7d4f884906e600033f6044f74a6f4c879c36d40):
+  core/src/GrowPatch.cpp                     seed-mode growth loop, candidate rule,
+                                             problem builder, loss weights
+  core/include/vc/tracer/CostFunctions.hpp   distance, symmetric Dirichlet and
+                                             normal-grid (with snap) losses
+  core/src/GrowPatchStraightLoss.hpp         straight loss
+  core/src/NormalGridVolume.cpp,
+  core/include/vc/core/util/NormalGridVolume.hpp
+                                             normal-grid slice lookup
+  core/src/GridStore.cpp,
+  core/include/vc/core/util/GridStore.hpp    slice file format and bucket query
+  core/include/vc/core/util/OMPThreadPointCollection.hpp
+                                             growth order and random start offset
+  apps/src/vc_grow_seg_from_seed.cpp         command line and parameter keys
+The tifxyz output follows the VC3D surface format. These files carry no
+separate copyright line; the project notice above applies.
+
+The least-squares solver (grower/src/lm.rs) follows
+the trust-region Levenberg-Marquardt method of Ceres Solver 2.2.0 (https://github.com/ceres-solver/ceres-solver), files
+internal/ceres/trust_region_minimizer.cc,
+internal/ceres/levenberg_marquardt_strategy.cc and
+internal/ceres/loss_function.cc. Ceres Solver carries this notice:
+
+  Ceres Solver - A fast non-linear least squares minimizer
+  Copyright 2023 Google Inc. All rights reserved.
+  http://ceres-solver.org/
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  * Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+  * Neither the name of Google Inc. nor the names of its contributors may be
+    used to endorse or promote products derived from this software without
+    specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+
+The random generator in grower/src/grow.rs is the public MT19937 algorithm
+(Matsumoto and Nishimura, 1998). It gives the sequence of std::mt19937.
+
+------------------------------------------------------------------------------
+Dependencies (Rust crates, from grower/Cargo.lock and ncp/Cargo.lock)
+------------------------------------------------------------------------------
+Licence as declared in each crate's Cargo.toml (crates.io).
+
+Direct dependencies:
+  rayon 1.12.0            MIT OR Apache-2.0
+  serde_json 1.0.154      MIT OR Apache-2.0
+  tiff 0.9.1              MIT
+  mimalloc 0.1.52         MIT   (optional feature, on by default)
+  libmimalloc-sys 0.1.49  MIT   (bundles the mimalloc C library, MIT)
+  memmap2 0.9.12          MIT OR Apache-2.0
+  wide 0.7.33             Zlib OR Apache-2.0 OR MIT
+
+Indirect dependencies:
+  adler2 2.0.1            0BSD OR MIT OR Apache-2.0
+  bytemuck 1.25.2         Zlib OR Apache-2.0 OR MIT
+  cc 1.12.0               MIT OR Apache-2.0
+  cfg-if 1.0.5            MIT OR Apache-2.0
+  crc32fast 1.5.6         MIT OR Apache-2.0
+  crossbeam-deque 0.8.8   MIT OR Apache-2.0
+  crossbeam-epoch 0.9.21  MIT OR Apache-2.0
+  crossbeam-utils 0.8.23  MIT OR Apache-2.0
+  either 1.19.0           MIT OR Apache-2.0
+  find-msvc-tools 0.1.16  MIT OR Apache-2.0
+  flate2 1.1.11           MIT OR Apache-2.0
+  itoa 1.0.19             MIT OR Apache-2.0
+  jpeg-decoder 0.3.2      MIT OR Apache-2.0
+  libc 0.2.191            MIT OR Apache-2.0
+  memchr 2.8.3            Unlicense OR MIT
+  miniz_oxide 0.9.1       MIT OR Zlib OR Apache-2.0
+  proc-macro2 1.0.107     MIT OR Apache-2.0
+  quote 1.0.47            MIT OR Apache-2.0
+  rayon-core 1.13.0       MIT OR Apache-2.0
+  safe_arch 0.7.4         Zlib OR Apache-2.0 OR MIT
+  serde 1.0.229           MIT OR Apache-2.0
+  serde_core 1.0.229      MIT OR Apache-2.0
+  serde_derive 1.0.229    MIT OR Apache-2.0
+  shlex 2.0.1             MIT OR Apache-2.0
+  simd-adler32 0.3.10     MIT
+  syn 3.0.10              MIT OR Apache-2.0
+  unicode-ident 1.0.27    (MIT OR Apache-2.0) AND Unicode-3.0
+  weezl 0.1.12            MIT OR Apache-2.0
+  zlib-rs 0.6.9           Zlib
+  zmij 1.0.23             MIT
+
+------------------------------------------------------------------------------
+Data
+------------------------------------------------------------------------------
+The benchmark script downloads public data of the Vesuvius Challenge
+(https://scrollprize.org). Those data have their own terms of use; this
+licence does not cover them.

@@ -1,0 +1,21 @@
+[package]
+name = "grower"
+version = "0.1.0"
+edition = "2021"
+description = "A surface grower that follows VC3D GrowPatch (seed mode with a normal grid)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+ncp = { path = "../ncp" }
+serde_json = "1"
+tiff = "0.9"
+rayon = "1"
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
+[features]
+# A general-purpose allocator that takes many small allocations on many threads better than the system one. Same output.
+default = ["mimalloc"]
+
+[profile.release]
+opt-level = 3
+debug = true
