@@ -229,8 +229,9 @@ const CAP_SEG: usize = 128;
 struct Payload {
     pts: Inline<Pt, CAP_PT>,
     run_end: Inline<u32, CAP_RUN>,
-    // Step 1: array of structures.
-    segs: Inline<SegGeom, CAP_SEG>,
+    // Step 1: array of structures. Only the step-1 kernel (array layout) fills it; the grower kernels use the arrays below,
+    // so this is a heap vector that stays empty for them (2,048 bytes less per payload than an inline buffer; same values).
+    segs: Vec<SegGeom>,
     // Step 2: structure of arrays (padded to a multiple of 8 for the lanes of step 3; a padded segment is out of range).
     mid_x: Inline<f32, CAP_SEG>,
     mid_y: Inline<f32, CAP_SEG>,
@@ -241,7 +242,7 @@ struct Payload {
 
 impl Payload {
     fn new() -> Self {
-        Payload { pts: Inline::new(), run_end: Inline::new(), segs: Inline::new(), mid_x: Inline::new(), mid_y: Inline::new(), n_x: Inline::new(), n_y: Inline::new(), num_segs: 0 }
+        Payload { pts: Inline::new(), run_end: Inline::new(), segs: Vec::new(), mid_x: Inline::new(), mid_y: Inline::new(), n_x: Inline::new(), n_y: Inline::new(), num_segs: 0 }
     }
     #[inline]
     fn run(&self, r: usize) -> &[Pt] {
@@ -498,7 +499,7 @@ impl<const SOA: bool, const MEMO: bool, const RED: bool, const SIMD: bool> FastK
                 }
             }
         } else {
-            for seg in pl.segs.as_slice() {
+            for seg in pl.segs.iter() {
                 let mut dist_sq = point_dist_sq(mid, seg.mid);
                 if dist_sq > roi_sq {
                     continue;
@@ -918,3 +919,11 @@ pub type Step1 = FastKernel<false, false, false, false>;
 pub type Step2 = FastKernel<true, true, false, false>;
 pub type Step2b = FastKernel<true, true, true, false>;
 pub type Step3 = FastKernel<true, true, true, true>;
+
+#[cfg(test)]
+mod payload_size {
+    #[test]
+    fn sizes() {
+        println!("size_of Payload = {} bytes", std::mem::size_of::<super::Payload>());
+    }
+}

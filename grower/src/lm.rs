@@ -15,6 +15,17 @@ pub static PAR_EVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 const PAR_MIN_TERMS: usize = 1500;
 /// Rejected steps with no accepted step after which a solve ends (docs/GATES.md, early stop). GR_NO_EARLY_STOP=1 gives the Ceres behaviour.
 const EARLY_STOP_REJECTED: usize = 10;
+/// Initial trust radius of the local solves in the round order. A start value of 10 was tested: its patches fell outside the
+/// gate 2A bounds, so the Ceres default stays. GR_INIT_RADIUS remains as a test switch.
+pub const ROUNDS_INITIAL_RADIUS: f64 = INITIAL_RADIUS;
+pub static ROUNDS_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn local_initial_radius() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let default = if ROUNDS_MODE.load(std::sync::atomic::Ordering::Relaxed) { ROUNDS_INITIAL_RADIUS } else { INITIAL_RADIUS };
+        std::env::var("GR_INIT_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    })
+}
 fn early_stop_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("GR_NO_EARLY_STOP").map(|v| v != "1").unwrap_or(true))
@@ -32,7 +43,8 @@ pub static LASTREJ: [[std::sync::atomic::AtomicU64; 24]; 4] = [const { [const { 
 pub static CLASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! {
     /// TEST ONLY: the class of the solve that runs on this thread (set by the caller).
-    pub static SOLVE_CLASS: std::cell::Cell<usize> = const { std::cell::Cell::new(3) };
+    /// 0 one-point, 1 radius 1, 2 radius 3, 3 larger, 4 outside the solves.
+    pub static SOLVE_CLASS: std::cell::Cell<usize> = const { std::cell::Cell::new(4) };
 }
 pub static INVALID: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 /// TEST ONLY: two arithmetic variants of a comparison with Ceres (GR_B1, GR_B2), read once.
@@ -100,9 +112,13 @@ fn evaluate<K: Kernel<Ctx = Ctx> + Send>(prob: &mut Problem<K>, pts: &[[f64; 3]]
             .terms
             .par_chunks_mut(chunk)
             .flat_map_iter(|ch| {
+                // A chunk can run on a thread that steals it; its allocations belong to the large solve.
+                let before = SOLVE_CLASS.with(|c| c.replace(3));
                 let mut c = K::ctx();
                 c.use_shared_memo();
-                ch.iter_mut().map(|t| eval_term(t, pts, &mut c, vol, want)).collect::<Vec<Row>>()
+                let rows = ch.iter_mut().map(|t| eval_term(t, pts, &mut c, vol, want)).collect::<Vec<Row>>();
+                SOLVE_CLASS.with(|c| c.set(before));
+                rows
             })
             .collect();
         let mut cost = 0.0;
@@ -197,7 +213,8 @@ pub fn solve<K: Kernel<Ctx = Ctx> + Send>(win: &mut Window, prob: &mut Problem<K
     let mut step = vec![0.0f64; n];
     let mut delta = vec![0.0f64; n];
     let mut cand = win.pts.clone();
-    let mut radius = INITIAL_RADIUS;
+    // The one-point solve keeps the Ceres default. For the local solves GR_INIT_RADIUS can set another start (a test switch).
+    let mut radius = if opt.max_iterations == ONE_POINT.max_iterations { INITIAL_RADIUS } else { local_initial_radius() };
     let mut decrease_factor = 2.0f64;
     let mut ata = vec![0.0f64; a.a.len()];
     let mut jtr = vec![0.0f64; n];
@@ -442,7 +459,7 @@ pub fn solve<K: Kernel<Ctx = Ctx> + Send>(win: &mut Window, prob: &mut Problem<K
         if relative_decrease > MIN_RELATIVE_DECREASE {
             // HandleSuccessfulStep
             if !any_successful {
-                FIRST[SOLVE_CLASS.with(|c| c.get())][rejected_first.min(23)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FIRST[SOLVE_CLASS.with(|c| c.get()).min(3)][rejected_first.min(23)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             any_successful = true;
             summary.accepted += 1;
@@ -478,7 +495,7 @@ pub fn solve<K: Kernel<Ctx = Ctx> + Send>(win: &mut Window, prob: &mut Problem<K
         }
     }
     if !any_successful {
-        let c = SOLVE_CLASS.with(|c| c.get());
+        let c = SOLVE_CLASS.with(|c| c.get()).min(3);
         END[c][end_reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LASTREJ[c][rejected_first.min(23)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

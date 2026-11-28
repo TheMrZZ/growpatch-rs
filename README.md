@@ -2,6 +2,12 @@
 
 growpatch-rs grows a surface patch from a seed point in a normal grid. It follows the seed mode of VC3D GrowPatch (`vc_grow_seg_from_seed` in [ScrollPrize/villa](https://github.com/ScrollPrize/villa), directory `volume-cartographer`). It accepts the same command line and writes the same tifxyz layout. Its `meta.json` has fewer fields than the GrowPatch one (type, format, uuid, name, scale, bbox, area_vx2, area_cm2, seed, max_gen, source, elapsed_time_s).
 
+This is version **rc3**. Changes since rc1, all with the same output (same digests on every gate workload, on macOS and Linux, at every thread count):
+- the generations overlap from generation 12 on, so more solves run at once;
+- whole-program optimisation in the release profile (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`), and an optional profile-guided build (`grower/scripts/build-pgo.sh`);
+- a smaller path-cache entry (the grower kernels do not use one of the two segment layouts, which no longer takes inline space): less memory and less copying in batches;
+- an optional allocation counter for profiling (`--features alloc-stats`, off by default, no extra dependency).
+
 It is not a byte-identical copy of GrowPatch. It solves each local problem as GrowPatch does, within the bounds in the results table below. For full patches, every measure of gate 2A is inside the bounds that its rule made from the spread of GrowPatch against itself.
 
 ## Scope
@@ -54,7 +60,7 @@ grower --volume <ignored> --params params.json --seed X Y Z \
 
 The program does not read `--volume` or any other unknown option, and gives no error for them.
 
-Test options, not for normal use: `--trace FILE` and `--follow FILE` (both force the sequential order), and `--term-costs STATE RADIUS ROW COLUMN`. Environment variables whose names start with `GR_` turn on test records and test switches. They are off by default, and they change no output unless they are set.
+Test options, not for normal use: `--trace FILE` and `--follow FILE` (both force the sequential order), and `--term-costs STATE RADIUS ROW COLUMN`. The build feature `alloc-stats` prints allocation counts per solve class at the end of a run (profiling only; it slows the program). Environment variables whose names start with `GR_` turn on test records and test switches. They are off by default, and they change no output unless they are set.
 
 **Parameter keys that the program reads**
 
@@ -89,6 +95,22 @@ cargo build --release
 
 The grower depends on the kernel crate `../ncp` as a path dependency. Keep the two folders side by side.
 
+**Optional profile-guided build.** `grower/scripts/build-pgo.sh <normal grid folder> [x y z]` builds an instrumented grower, runs it on one patch of your grid (default: the tutorial seed of PHerc. 1447) in both orders, and builds the grower again with that profile into `grower/target-pgo/release/grower`. It needs the `llvm-tools` component of your Rust toolchain. The output is the same as the plain build; the time is 3 to 9 % lower in our tests (table below).
+
+## Batch use: many short patches
+
+For a batch of many short patches (for example the ring growth of a whole area), run **one process per core, each with `--threads 1`**, rather than fewer processes with more threads. A short patch has little parallel work inside it, so extra threads in one process help little, and separate processes use the cores fully. The output of a patch does not depend on the thread count (`--order rounds`), so the split changes the time, not the result.
+
+Measured on a Linux PC (AMD Ryzen 5 5600X, 6 cores / 12 threads): the same 24 ring patches of PHerc. 0800 (15 generations, round order, kernel `fast`), the same thread budget split two ways, 3 alternated runs, wall time until the last output was written. All 18 runs gave the same output for the 24 patches.
+
+| Thread budget | 1 process | 2 processes | Change |
+|---|---|---|---|
+| 2 | 1 × 2 threads: 19.5 – 20.1 s | 2 × 1 thread: 16.6 – 17.1 s | −15 % |
+| 6 | 1 × 6 threads: 17.1 – 17.3 s | 2 × 3 threads: 9.4 – 9.5 s | −45 % |
+| 12 | 1 × 12 threads: 19.7 – 20.1 s | 2 × 6 threads: 9.4 – 9.6 s | −52 % |
+
+One process of a 15-generation ring patch took 761 to 820 MB of resident memory at its peak, from 1 to 12 threads. Most of it is mapped slice pages, which processes on one machine share through the file cache; plan about 1 GB per process (grower and a calling script).
+
 `bench/bench.py` downloads only the public data that one benchmark needs and times the grower (see `bench/README.md`).
 
 ## Results
@@ -114,13 +136,26 @@ Times of gate 3 (Mac, Apple M4 Pro, median of 5 runs, wall time of the whole com
 | 30 generations, 10 threads | 13.18 s (1 thread, see limits) | 9.34 s (1 thread) | 2.32 s |
 | 70 generations, 10 threads | 38.52 s (1 thread) | 27.47 s (1 thread) | 6.19 s |
 
-These grower times are from the gate 3 binary. Gate 3b used a newer binary, and the released source is newer than both: it adds a one-graph schedule and a parallel evaluation of large solves. Its outputs are equal to those binaries on every gate workload (same digests), but its times were not measured under a gate rule. For scale, single runs of the released source on the same Mac: 30 generations 4.6 s at 1 thread and 1.5 s at 10 threads; 70 generations 14.1 s and 3.6 s.
+These grower times are from the gate 3 binary. Gate 3b used a newer binary. Their outputs are equal to those of rc3 on every gate workload.
+
+**Times of rc3** (Mac, Apple M4 Pro, a quiet machine, 5 alternated runs per case, median and range, wall time of the whole command, tutorial seed; all builds give the same digests). rc1 is the previous release, "rc3" is the plain build of this release, "rc3, PGO" the optional profile-guided build:
+
+| Case | rc1 | rc3 | rc3, PGO |
+|---|---|---|---|
+| 30 generations, 1 thread | 4.74 s (4.72 – 4.77) | 4.73 s (4.70 – 4.80) | 4.35 s (4.34 – 4.37) |
+| 30 generations, 10 threads | 1.55 s (1.53 – 1.62) | 1.48 s (1.47 – 1.61) | 1.50 s (1.38 – 1.59) |
+| 70 generations, 1 thread | 14.03 s (13.99 – 14.04) | 14.06 s (13.98 – 14.75) | 13.00 s (12.94 – 13.03) |
+| 70 generations, 10 threads | 3.59 s (3.50 – 4.00) | 3.91 s (3.30 – 4.24) | 3.27 s (3.18 – 3.40) |
+
+The rc3 and rc1 columns come from two sessions of runs on the same machine; at 10 threads the ranges overlap widely, so these medians do not show a difference. The PGO column was measured without the smaller path-cache entry, which does not change the time of one patch (next paragraph).
+
+**The smaller path-cache entry** (5,992 → 3,936 bytes) shows in batches and in memory, not in the time of one patch. Linux PC above, 3 alternated runs against the build without it, median: tutorial at 70 generations 19.93 → 19.63 s at 1 thread and 5.56 → 5.36 s at 6 threads; the 24 ring patches as 2 processes × 3 threads 9.53 → 8.98 s (−5.8 %); peak resident memory 1,725 → 1,668 MB (70 generations, 6 threads) and 965 → 831 MB (ring patches).
 
 ## Limits
 
 - **Not byte-identical to GrowPatch.** On every recorded call, kernel `exact` gives the same bits as the C++ loss compiled without fused multiply-add, and kernels `fast` and `red` differ from it by at most 9.5e-10 relative. The shipped C++ builds fuse multiply-add: against them the derivative values differ by up to 2.9e-3 relative, and the macOS and Linux C++ builds also differ from each other in that way. Small differences grow over generations, as they do in GrowPatch between two runs (see `docs/CXX-VARIABILITY.md`). On hard seeds a 1e-7 change moves the GrowPatch result by up to 28 points of the reference score.
-- **Outputs differ between machines.** A full patch on macOS and a full patch on Linux are not the same bytes. The probable cause is the system logarithm function of the Cauchy loss: by a search of the source it is the only math-library call on the default path (square roots are exact by the IEEE rule). No run has confirmed this cause.
-- **Same output at every thread count on one machine** with `--order rounds`: checked at 1, 2, 5, 6 and 10 threads on the Mac, and at 1, 6 and 12 threads on Linux.
+- **Outputs differ between machines.** A full patch on macOS and a full patch on Linux are not the same bytes. The probable cause is the system logarithm function of the Cauchy loss: by a search of the source it is the only math-library call on the default path (square roots are exact by the IEEE rule). No run has confirmed this cause. Between two Macs with different macOS versions (same arm64 binary) the round order gave the same bytes on every tested workload, but the sequential order did not; this also points to the system math library.
+- **Same output at every thread count on one machine** with `--order rounds`: checked at 1, 2, 5, 6 and 10 threads on two Macs, and at 1, 6 and 12 threads on Linux.
 - **GrowPatch on macOS has no OpenMP threads.** The project links an OpenMP stub there, as its public macOS release does. So the GrowPatch times at "10 threads" in the table above are one-thread times. They say nothing about threaded GrowPatch. On a Linux PC (6 cores, 12 threads, single runs under load), threaded GrowPatch with #2602 and the cache change took 4.8 to 5.3 s at 30 generations and 12.3 to 12.6 s at 70 generations, against 4.7 s and 10.0 s for the grower of gate 3.
 - **Tested scope:** two scrolls (PHerc. 1447 and PHerc. 0800), seed mode with the public m7 normal grids, `step_size` 20, patches up to 70 generations. Other scrolls, grids or step sizes are not tested.
 - **Linear solver:** Ceres uses a dense QR for the one-point solve and a sparse Cholesky for the other solves. The grower uses one envelope Cholesky of the normal equations for all solves. No factorisation failed on the tested workloads.

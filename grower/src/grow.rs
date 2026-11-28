@@ -277,6 +277,7 @@ fn local_solve_win<K: Kernel<Ctx = Ctx> + Send>(win: Window, cy: i32, cx: i32, r
     let first = lm::FIRST_EVAL_NS.with(|c| c.get()) - f0;
     SPLIT[1].fetch_add(first, std::sync::atomic::Ordering::Relaxed);
     SPLIT[2].fetch_add(ts.elapsed().as_nanos() as u64 - first, std::sync::atomic::Ordering::Relaxed);
+    lm::SOLVE_CLASS.with(|c| c.set(4));
     r
 }
 
@@ -296,7 +297,9 @@ fn one_point_win<K: Kernel<Ctx = Ctx> + Send>(win: Window, py: i32, px: i32, s: 
     lm::SOLVE_CLASS.with(|c| c.set(0));
     let mut prob: Problem<K> = Problem::new(&win);
     prob.add_dist_straight(&win, (py, px), s);
-    finish(win, prob, py, px, 0, &lm::ONE_POINT, ctx, vol, Some((py, px)))
+    let r = finish(win, prob, py, px, 0, &lm::ONE_POINT, ctx, vol, Some((py, px)));
+    lm::SOLVE_CLASS.with(|c| c.set(4));
+    r
 }
 
 /// One solve of a C++ trace: kind ('L' or 'C'), the header fields, the vertices after the solve.
@@ -577,11 +580,20 @@ fn counter_offset(seed: u32, generation: i32, y: i32, x: i32, d: u64) -> f64 {
 /// copies its window under the read lock, runs without a lock and writes its result under the write lock.
 /// Returns false when the candidate is skipped.
 fn place<K: Kernel<Ctx = Ctx> + Send>(lock: &std::sync::RwLock<Grid>, p: (i32, i32), s: &Settings, seed: u32, generation: i32, ctx: &mut Ctx, vol: &NormalGridVolume) -> bool {
+    place_decide::<K>(lock, p, s, seed, generation, ctx, vol, |_| {})
+}
+
+/// `place` with a call of `decided(placed)` at the moment when it is known if the candidate is placed or skipped
+/// (before its solves).
+#[allow(clippy::too_many_arguments)]
+fn place_decide<K: Kernel<Ctx = Ctx> + Send>(lock: &std::sync::RwLock<Grid>, p: (i32, i32), s: &Settings, seed: u32, generation: i32, ctx: &mut Ctx, vol: &NormalGridVolume, decided: impl FnOnce(bool)) -> bool {
     let init = {
         let grid = lock.read().unwrap();
         let (w, h) = (grid.w, grid.h);
         let pi = grid.idx(p.0, p.1);
         if grid.state[pi] & (STATE_LOC_VALID | STATE_COORD_VALID) != 0 {
+            drop(grid);
+            decided(false);
             return false;
         }
         let mut ref_count = 0;
@@ -619,6 +631,8 @@ fn place<K: Kernel<Ctx = Ctx> + Send>(lock: &std::sync::RwLock<Grid>, p: (i32, i
             avg[d] /= ref_count as f64;
         }
         if avg[2] < s.z_min as f64 || avg[2] > s.z_max as f64 || avg[1] < s.y_min as f64 || avg[1] > s.y_max as f64 || avg[0] < s.x_min as f64 || avg[0] > s.x_max as f64 {
+            drop(grid);
+            decided(false);
             return false;
         }
         let b = grid.pts[grid.idx(best_l.0, best_l.1)];
@@ -630,6 +644,7 @@ fn place<K: Kernel<Ctx = Ctx> + Send>(lock: &std::sync::RwLock<Grid>, p: (i32, i
         grid.pts[pi] = init;
         grid.state[pi] = STATE_LOC_VALID | STATE_COORD_VALID;
     }
+    decided(true);
     let win = lock.read().unwrap().window(p.0, p.1, 3);
     let t0 = std::time::Instant::now();
     let r = one_point_win::<K>(win, p.0, p.1, s, ctx, vol);
@@ -660,6 +675,254 @@ fn radius8_task<K: Kernel<Ctx = Ctx> + Send>(lock: &std::sync::RwLock<Grid>, p: 
         R8_LOG.lock().unwrap().push(format!("{} {} {} {} {} {} {:.6e} {:.6e} {} {} {} {:.9e} {:.9e} {:.6e} {:.6e} {:.6e} {:.6e} {}", generation, p.0, p.1, r.summary.iterations, ns, d.len(), d.iter().cloned().fold(0.0, f64::max), d.iter().sum::<f64>() / d.len().max(1) as f64, over(0.01), over(0.1), over(1.0), r.summary.final_cost, r.summary.start[0], r.summary.start[1], r.summary.start[2], r.summary.start[3], r.summary.start[4], r.summary.accepted));
     }
     commit(&mut grid, &r);
+}
+
+/// The candidate list of a generation, as the C++ code builds it: the 8 neighbours of the new points of the generation
+/// before (or, while the used rectangle has holes, of every valid point inside it), two cells inside the work grid, not
+/// valid and not listed before. Sets the "listed" flag of each candidate.
+fn candidate_list(grid: &mut Grid, used: (i32, i32, i32, i32), fringe: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let (w, h) = (grid.w, grid.h);
+    let contains = |u: (i32, i32, i32, i32), y: i32, x: i32| x >= u.0 && x < u.0 + u.2 && y >= u.1 && y < u.1 + u.3;
+    let mut cands: Vec<(i32, i32)> = Vec::new();
+    let mut used_fully_valid = true;
+    'scan: for j in used.1..used.1 + used.3 {
+        for i in used.0..used.0 + used.2 {
+            if grid.state[grid.idx(j, i)] & STATE_LOC_VALID == 0 {
+                used_fully_valid = false;
+                break 'scan;
+            }
+        }
+    }
+    let mut append = |grid: &mut Grid, cands: &mut Vec<(i32, i32)>, p: (i32, i32)| {
+        if !(p.1 >= 2 && p.1 < w - 2 && p.0 >= 2 && p.0 < h - 2) {
+            return;
+        }
+        let i = grid.idx(p.0, p.1);
+        if grid.state[i] & STATE_PROCESSING != 0 || grid.state[i] & STATE_LOC_VALID != 0 {
+            return;
+        }
+        grid.state[i] |= STATE_PROCESSING;
+        cands.push(p);
+    };
+    if !used_fully_valid {
+        for j in used.1..used.1 + used.3 {
+            for i in used.0..used.0 + used.2 {
+                if grid.state[grid.idx(j, i)] & STATE_LOC_VALID == 0 {
+                    continue;
+                }
+                for n in NEIGHS {
+                    let c = (j + n.0, i + n.1);
+                    if contains(used, c.0, c.1) {
+                        append(grid, &mut cands, c);
+                    }
+                }
+            }
+        }
+    } else {
+        for p in fringe {
+            for n in NEIGHS {
+                append(grid, &mut cands, (p.0 + n.0, p.1 + n.1));
+            }
+        }
+    }
+    cands
+}
+
+/// One task of the pipeline: a candidate or a radius-8 solve.
+struct Node {
+    cell: (i32, i32),
+    radius8: bool,
+    /// Index of the candidate in the tile order of its generation (for a radius-8 solve: of its candidate).
+    idx: usize,
+    gen: std::sync::Arc<GenData>,
+    /// (done, tasks that wait for this one)
+    st: std::sync::Mutex<(bool, Vec<std::sync::Arc<Node>>)>,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// What the tasks of one generation share.
+struct GenData {
+    generation: i32,
+    /// The candidates in their tile order.
+    cands: Vec<(i32, i32)>,
+    /// Per candidate: 0 not decided, 1 skipped, 2 placed.
+    decided: Vec<std::sync::atomic::AtomicU8>,
+    undecided: std::sync::atomic::AtomicUsize,
+    unfinished: std::sync::atomic::AtomicUsize,
+}
+
+struct PipeShared<'a> {
+    lock: &'a std::sync::RwLock<Grid>,
+    s: &'a Settings,
+    seed: u32,
+    vol: &'a NormalGridVolume,
+    progress: &'a (std::sync::Mutex<()>, std::sync::Condvar),
+}
+
+fn pipe_notify(sh: &PipeShared) {
+    let _g = sh.progress.0.lock().unwrap();
+    sh.progress.1.notify_all();
+}
+
+fn pipe_spawn<'s, K: Kernel<Ctx = Ctx> + Send>(sc: &rayon::Scope<'s>, node: std::sync::Arc<Node>, sh: &'s PipeShared<'s>) {
+    let log = SCHED_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let ready = if log { sched_now() } else { 0 };
+    sc.spawn(move |sc| {
+        let start = if log { sched_now() } else { 0 };
+        let gd = &node.gen;
+        with_ctx::<K, _>(|ctx| {
+            if !node.radius8 {
+                place_decide::<K>(sh.lock, node.cell, sh.s, sh.seed, gd.generation, ctx, sh.vol, |ok| {
+                    gd.decided[node.idx].store(1 + ok as u8, std::sync::atomic::Ordering::Release);
+                    gd.undecided.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    pipe_notify(sh);
+                });
+            } else {
+                let state = gd.decided[node.idx].load(std::sync::atomic::Ordering::Acquire);
+                assert!(state != 0, "a radius-8 solve started before its candidate");
+                if state == 2 {
+                    radius8_task::<K>(sh.lock, node.cell, gd.generation, sh.s, ctx, sh.vol);
+                }
+            }
+        });
+        if log {
+            SCHED_TASKS.lock().unwrap().push([if node.radius8 { 18 } else { 8 }, ready, start, sched_now()]);
+        }
+        let waiters = {
+            let mut st = node.st.lock().unwrap();
+            st.0 = true;
+            std::mem::take(&mut st.1)
+        };
+        for w in waiters {
+            if w.waiting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                pipe_spawn::<K>(sc, w, sh);
+            }
+        }
+        gd.unfinished.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        pipe_notify(sh);
+    });
+}
+
+/// The growth from generation 12 on (2b stage B): the generations overlap. The meaning is the fixed sequence
+/// "candidates of g in tile order, radius-8 solves of g in tile order, candidates of g + 1, ...". A task starts when
+/// every task before it in that sequence that shares a vertex with it is done: candidate and candidate within 8 cells,
+/// candidate and radius-8 solve within 14, two radius-8 solves within 18. The candidate list of generation g + 1 is
+/// built when every candidate of g has decided (placed or skipped; the list reads only those flags) and every task of
+/// g - 1 is done; so a new task can only share vertices with tasks of its own generation and of the one before.
+/// The bookkeeping (new points, used rectangle, counters) is merged in tile order. Independent of the thread count.
+#[allow(clippy::too_many_arguments)]
+fn pipeline<K: Kernel<Ctx = Ctx> + Send>(grid: Grid, mut generation: i32, stop_gen: i32, mut fringe: Vec<(i32, i32)>, mut used: (i32, i32, i32, i32), mut succ: usize, s: &Settings, seed: u32, vol: &NormalGridVolume) -> (Grid, i32, (i32, i32, i32, i32), usize) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    use std::sync::Arc;
+    let lock = std::sync::RwLock::new(grid);
+    let progress = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+    let sh = PipeShared { lock: &lock, s, seed, vol, progress: &progress };
+    let contains = |u: (i32, i32, i32, i32), y: i32, x: i32| x >= u.0 && x < u.0 + u.2 && y >= u.1 && y < u.1 + u.3;
+    let cheb = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs().max((a.1 - b.1).abs());
+    let reach = |a: &Node, b: &Node| if !a.radius8 && !b.radius8 { 8 } else if a.radius8 && b.radius8 { 18 } else { 14 };
+    let phase_begin = sched_now();
+    let mut total = 0u64;
+    rayon::in_place_scope(|sc| {
+        // The generation before (its data and tasks) and the one before that (its data).
+        let mut prev: Option<(Arc<GenData>, Vec<Arc<Node>>)> = None;
+        let mut prev2: Option<Arc<GenData>> = None;
+        loop {
+            // Wait: every candidate of the generation before has decided, and the generation before that is done.
+            {
+                let mut g = progress.0.lock().unwrap();
+                loop {
+                    let a = prev.as_ref().map(|p| p.0.undecided.load(Acquire) == 0).unwrap_or(true);
+                    let b = prev2.as_ref().map(|p| p.unfinished.load(Acquire) == 0).unwrap_or(true);
+                    if a && b {
+                        break;
+                    }
+                    g = progress.1.wait(g).unwrap();
+                }
+            }
+            // Bookkeeping of the generation before, in tile order.
+            if let Some((gd, _)) = &prev {
+                let mut grid = lock.write().unwrap();
+                for (k, &p) in gd.cands.iter().enumerate() {
+                    if gd.decided[k].load(Acquire) != 2 {
+                        continue;
+                    }
+                    let pi = grid.idx(p.0, p.1);
+                    grid.gen[pi] = gd.generation as u16;
+                    succ += 1;
+                    if !contains(used, p.0, p.1) {
+                        let (ux0, uy0) = (used.0.min(p.1), used.1.min(p.0));
+                        let (ux1, uy1) = ((used.0 + used.2).max(p.1 + 1), (used.1 + used.3).max(p.0 + 1));
+                        used = (ux0, uy0, ux1 - ux0, uy1 - uy0);
+                    }
+                    fringe.push(p);
+                }
+            }
+            // The head of the generation loop, as in the plain loop.
+            if fringe.is_empty() {
+                break;
+            }
+            generation += 1;
+            if stop_gen != 0 && generation >= stop_gen {
+                break;
+            }
+            let cands = candidate_list(&mut lock.write().unwrap(), used, &fringe);
+            fringe.clear();
+            // The tasks of this generation in their fixed order: candidates in tile order, then the radius-8 solves.
+            let order = tile_order(&cands, 8);
+            let ordered: Vec<(i32, i32)> = order.iter().map(|&i| cands[i]).collect();
+            let nc = ordered.len();
+            let pos8: Vec<usize> = (0..nc).filter(|&k| ordered[k].0 % 4 == 0 && ordered[k].1 % 4 == 0).collect();
+            let pts8: Vec<(i32, i32)> = pos8.iter().map(|&k| ordered[k]).collect();
+            let order8 = tile_order(&pts8, 18);
+            let gd = Arc::new(GenData {
+                generation,
+                cands: ordered.clone(),
+                decided: (0..nc).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+                undecided: std::sync::atomic::AtomicUsize::new(nc),
+                unfinished: std::sync::atomic::AtomicUsize::new(nc + pts8.len()),
+            });
+            let mk = |cell: (i32, i32), radius8: bool, idx: usize| Arc::new(Node { cell, radius8, idx, gen: gd.clone(), st: std::sync::Mutex::new((false, Vec::new())), waiting: std::sync::atomic::AtomicUsize::new(1) });
+            let mut nodes: Vec<Arc<Node>> = (0..nc).map(|k| mk(ordered[k], false, k)).collect();
+            nodes.extend(order8.iter().map(|&j| mk(pts8[j], true, pos8[j])));
+            total += nodes.len() as u64;
+            ROUNDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ROUNDS[1].fetch_add(nc as u64, std::sync::atomic::Ordering::Relaxed);
+            ROUNDS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ROUNDS[3].fetch_add(pts8.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // A task waits for the tasks before it that share a vertex with it: all tasks of the generation before,
+            // and the earlier tasks of its own generation.
+            let wait_for = |x: &Arc<Node>, p: &Arc<Node>| {
+                if cheb(x.cell, p.cell) <= reach(x, p) {
+                    let mut st = p.st.lock().unwrap();
+                    if !st.0 {
+                        x.waiting.fetch_add(1, AcqRel);
+                        st.1.push(x.clone());
+                    }
+                }
+            };
+            for (k, x) in nodes.iter().enumerate() {
+                if let Some((_, pn)) = &prev {
+                    for p in pn {
+                        wait_for(x, p);
+                    }
+                }
+                for p in &nodes[..k] {
+                    wait_for(x, p);
+                }
+            }
+            for x in &nodes {
+                if x.waiting.fetch_sub(1, AcqRel) == 1 {
+                    pipe_spawn::<K>(sc, x.clone(), &sh);
+                }
+            }
+            prev2 = prev.take().map(|p| p.0);
+            prev = Some((gd, nodes));
+        }
+    });
+    if SCHED_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        SCHED_PHASES.lock().unwrap().push([0, phase_begin, sched_now(), total]);
+    }
+    (lock.into_inner().unwrap(), generation, used, succ)
 }
 
 /// Sequential order: the order of the C++ code at one thread, with the C++ random sequence.
@@ -703,6 +966,15 @@ pub fn grow_sequential<K: Kernel<Ctx = Ctx> + Send>(origin: [f64; 3], cfg: &mut 
     let contains = |u: (i32, i32, i32, i32), y: i32, x: i32| x >= u.0 && x < u.0 + u.2 && y >= u.1 && y < u.1 + u.3;
 
     while !fringe.is_empty() {
+        if cfg.rounds && generation >= 11 && std::env::var("GR_NO_PIPELINE").map(|v| v != "1").unwrap_or(true) {
+            // From generation 12 on the generations overlap (2b stage B); the output is that of the loop below.
+            let (g2, gen2, used2, succ2) = pipeline::<K>(std::mem::replace(&mut grid, Grid { w, h, pts: Vec::new(), state: Vec::new(), gen: Vec::new() }), generation, stop_gen, std::mem::take(&mut fringe), used, succ, &s, cfg.rng_seed, vol);
+            grid = g2;
+            generation = gen2;
+            used = used2;
+            succ = succ2;
+            break;
+        }
         let global_opt = generation <= 10;
         generation += 1;
         if stop_gen != 0 && generation >= stop_gen {

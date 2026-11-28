@@ -15,7 +15,14 @@ mimalloc = { version = "0.1", default-features = false, optional = true }
 [features]
 # A general-purpose allocator that takes many small allocations on many threads better than the system one. Same output.
 default = ["mimalloc"]
+# Profile only: counts allocations and bytes per solve class (one-point, radius 1, radius 3, larger, other). Off by default.
+alloc-stats = []
 
 [profile.release]
 opt-level = 3
 debug = true
+# Whole-program optimisation. Same output (checked on the gate workloads, macOS and Linux); time within 1 %, kept as the base of the optional
+# profile-guided build (scripts/build-pgo.sh), which gives 3 to 9 %.
+lto = "fat"
+codegen-units = 1
+panic = "abort"

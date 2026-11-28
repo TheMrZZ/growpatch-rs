@@ -2,9 +2,61 @@
 //! grower --params P.json --seed X Y Z --target-dir DIR [--segment-name N] [--rng-seed S] [--volume V (ignored)]
 //!        [--kernel fast|exact] [--trace FILE]
 
-#[cfg(feature = "mimalloc")]
+#[cfg(all(feature = "mimalloc", not(feature = "alloc-stats")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Profile only: the allocator of the build, with counts of allocations and bytes per solve class and the live bytes.
+#[cfg(feature = "alloc-stats")]
+mod alloc_stats {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+    pub static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub static BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    pub static LIVE: AtomicI64 = AtomicI64::new(0);
+    pub static PEAK: AtomicI64 = AtomicI64::new(0);
+    pub struct Counting;
+    #[cfg(feature = "mimalloc")]
+    static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
+    #[cfg(not(feature = "mimalloc"))]
+    static INNER: std::alloc::System = std::alloc::System;
+    fn class() -> usize {
+        crate::lm::SOLVE_CLASS.try_with(|c| c.get()).unwrap_or(4).min(4)
+    }
+    fn note(n: usize) {
+        let k = class();
+        COUNT[k].fetch_add(1, Relaxed);
+        BYTES[k].fetch_add(n as u64, Relaxed);
+        let live = LIVE.fetch_add(n as i64, Relaxed) + n as i64;
+        PEAK.fetch_max(live, Relaxed);
+    }
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            note(l.size());
+            INNER.alloc(l)
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            LIVE.fetch_sub(l.size() as i64, Relaxed);
+            INNER.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            note(n);
+            LIVE.fetch_sub(l.size() as i64, Relaxed);
+            INNER.realloc(p, l, n)
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+    pub fn report() {
+        let names = ["one-point", "radius 1", "radius 3", "radius 8 and larger", "outside the solves"];
+        let mut s = String::from("ALLOC per solve class (count, MB):");
+        for k in 0..5 {
+            s.push_str(&format!(" {} {} / {:.1};", names[k], COUNT[k].load(Relaxed), BYTES[k].load(Relaxed) as f64 / 1e6));
+        }
+        s.push_str(&format!(" peak live heap {:.1} MB", PEAK.load(Relaxed) as f64 / 1e6));
+        println!("{s}");
+    }
+}
 
 mod chol;
 mod grow;
@@ -160,6 +212,7 @@ fn main() {
     if let Some(t) = arg(&args, "--threads") {
         rayon::ThreadPoolBuilder::new().num_threads(t.parse().expect("--threads N")).build_global().unwrap();
     }
+    lm::ROUNDS_MODE.store(rounds, std::sync::atomic::Ordering::Relaxed);
     // Parallel term evaluation inside large solves: on in the round order (about 8 % of the wall time, same digest); GR_PAR_EVAL=0 turns it off.
     lm::PAR_EVAL.store(rounds && std::env::var("GR_PAR_EVAL").map(|v| v != "0").unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
     let mut cfg = Config { rounds, follow, generations: i("generations", 100), settings, rng_seed, trace: arg(&args, "--trace").map(|p| std::fs::File::create(p).expect("trace file")) };
@@ -200,6 +253,8 @@ fn main() {
     }
     save(&grown, Path::new(&target), &name, step as f64, voxelsize, seed, elapsed);
     println!("grow time {:.3} s, slices opened {}", elapsed, vol.slices_open());
+    #[cfg(feature = "alloc-stats")]
+    alloc_stats::report();
     // TEST ONLY: GR_SLICE_LIST=<file> writes the slices that the run asked for ("plane index exists").
     if let Ok(p) = std::env::var("GR_SLICE_LIST") {
         std::fs::write(p, vol.asked().iter().map(|(d, i, e)| format!("{} {} {}\n", d, i, *e as i32)).collect::<String>()).unwrap();

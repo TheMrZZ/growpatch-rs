@@ -150,6 +150,13 @@ Rule sha256 78c79337…, fixed before the change was made.
 - 87 % of the radius-8 solves move no vertex (1,515 of 1,740 on seven workloads), so the change saves time.
 - Checks after the change, all passed: the outputs of gates 1 and 1b; the 14 outputs of gate 2A, byte for byte; the 24 ring patches of the gate 3 batch; the tutorial seed at 30 and 70 generations at every thread count on both machines. In follow mode, 38 and 40 solves of gates 1 and 1b now end after 11 passes where Ceres takes 16, each with a difference of exactly 0 to the Ceres result.
 
+## A smaller initial trust radius: tested after rc1, FAIL
+
+- **Change tested:** the local solves of the round order start with a trust radius of 10 in place of the Ceres default 1e4. The value was fixed in a hashed rule from step counts and times only, before any quality measure. The one-point solves and the sequential order kept 1e4.
+- **Why it was tried:** after a first rejected step, Ceres almost never accepts a step at the radii 5,000, 1,250 or 156, so a start at 10 saves rejected steps (about 10 % of the time).
+- **Gate 2A: FAIL.** The distance to the GrowPatch patch failed on 4 of 7 workloads, the area on 3, and the share near the published winding on 1. The patches left the spread of GrowPatch against itself, also on the stable seeds.
+- **Result:** the Ceres default stays. The switch `GR_INIT_RADIUS` remains for tests.
+
 ## Gate 3: FAIL as written
 
 Rule sha256 7d1432ac… (amendment 1: b731cb6f…, amendment 2: d090284c…). Both amendments were made before any counted run with a time:
